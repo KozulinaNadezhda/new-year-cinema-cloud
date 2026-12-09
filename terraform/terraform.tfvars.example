@@ -1,0 +1,5 @@
+folder_id           = "b1gdoi6rje97o8vsbugb"
+default_zone        = "ru-central1-a"
+secondary_zone      = "ru-central1-d"
+bucket_name         = "new-year-cinema-static-32486"
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"

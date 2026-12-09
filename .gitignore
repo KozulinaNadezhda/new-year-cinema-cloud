@@ -1,0 +1,17 @@
+# Secrets and Terraform state
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+*.json
+*.pem
+*.key
+
+# Python
+__pycache__/
+.venv/
+venv/
+.env
+app/movies.json
+.terraform.lock.hcl
