@@ -87,21 +87,42 @@ def get_ydb_pool():
 
         import ydb
 
+        certs = b""
+        load_ca = getattr(ydb, "load_ydb_root_certificate", None)
+        if callable(load_ca):
+            try:
+                certs += load_ca() + b"\n"
+            except Exception:
+                pass
+        sys_ca = Path("/etc/ssl/certs/ca-certificates.crt")
+        if sys_ca.exists():
+            certs += sys_ca.read_bytes()
+
         driver_config = ydb.DriverConfig(
             endpoint=YDB_ENDPOINT,
             database=YDB_DATABASE,
             credentials=ydb.iam.MetadataUrlCredentials(),
+            root_certificates=certs or None,
         )
         driver = ydb.Driver(driver_config)
-        driver.wait(timeout=15, fail_fast=True)
-        pool = ydb.QuerySessionPool(driver)
+        try:
+            driver.wait(timeout=15, fail_fast=True)
+        except Exception as exc:
+            details = ""
+            try:
+                details = driver.discovery_debug_details()
+            except Exception:
+                pass
+            try:
+                driver.stop()
+            except Exception:
+                pass
+            raise RuntimeError(f"{exc} | {details}")
 
-        # Создаём таблицу movies при первом запуске
-        pool.execute_with_retries(
-            """
+        create_sql = """
             CREATE TABLE IF NOT EXISTS movies (
-                id Utf8 NOT NULL,
-                title Utf8 NOT NULL,
+                id Utf8,
+                title Utf8,
                 genre Utf8,
                 year Int32,
                 rating Int32,
@@ -109,8 +130,14 @@ def get_ydb_pool():
                 watched Bool,
                 PRIMARY KEY (id)
             );
-            """
-        )
+        """
+        pool = ydb.QuerySessionPool(driver)
+        try:
+            pool.execute_with_retries(create_sql)
+        except Exception:
+            table_client = ydb.TableClient(driver)
+            table_client.retry_operation_sync(lambda session: session.execute_scheme(create_sql))
+
         _ydb_pool = pool
         return _ydb_pool
 
@@ -118,7 +145,7 @@ def get_ydb_pool():
 def row_to_dict(row):
     return {
         "id": row["id"],
-        "title": row["title"],
+        "title": row["title"] or "",
         "genre": row["genre"] or "",
         "year": row["year"],
         "rating": row["rating"],
@@ -149,7 +176,7 @@ def ydb_get(movie_id):
         SELECT id, title, genre, year, rating, mood, watched
         FROM movies WHERE id = $id;
         """,
-        {"$id": (movie_id, ydb.PrimitiveType.Utf8)},
+        {"$id": ydb.TypedValue(movie_id, ydb.PrimitiveType.Utf8)},
     )
     for rs in result_sets:
         if rs.rows:
@@ -174,13 +201,13 @@ def ydb_upsert(movie):
         VALUES ($id, $title, $genre, $year, $rating, $mood, $watched);
         """,
         {
-            "$id": (movie["id"], ydb.PrimitiveType.Utf8),
-            "$title": (movie["title"], ydb.PrimitiveType.Utf8),
-            "$genre": (movie["genre"], ydb.PrimitiveType.Utf8),
-            "$year": (movie["year"], ydb.OptionalType(ydb.PrimitiveType.Int32)),
-            "$rating": (movie["rating"], ydb.PrimitiveType.Int32),
-            "$mood": (movie["mood"], ydb.PrimitiveType.Utf8),
-            "$watched": (movie["watched"], ydb.PrimitiveType.Bool),
+            "$id": ydb.TypedValue(movie["id"], ydb.PrimitiveType.Utf8),
+            "$title": ydb.TypedValue(movie["title"], ydb.PrimitiveType.Utf8),
+            "$genre": ydb.TypedValue(movie["genre"], ydb.PrimitiveType.Utf8),
+            "$year": ydb.TypedValue(movie["year"], ydb.OptionalType(ydb.PrimitiveType.Int32)),
+            "$rating": ydb.TypedValue(movie["rating"], ydb.PrimitiveType.Int32),
+            "$mood": ydb.TypedValue(movie["mood"], ydb.PrimitiveType.Utf8),
+            "$watched": ydb.TypedValue(movie["watched"], ydb.PrimitiveType.Bool),
         },
     )
 
@@ -194,7 +221,7 @@ def ydb_delete(movie_id):
         DECLARE $id AS Utf8;
         DELETE FROM movies WHERE id = $id;
         """,
-        {"$id": (movie_id, ydb.PrimitiveType.Utf8)},
+        {"$id": ydb.TypedValue(movie_id, ydb.PrimitiveType.Utf8)},
     )
 
 
@@ -215,9 +242,12 @@ def health():
 
 @app.get("/api/movies")
 def get_movies():
-    if use_ydb():
-        return jsonify(ydb_list()), 200
-    return jsonify(local_read_all()), 200
+    try:
+        if use_ydb():
+            return jsonify(ydb_list()), 200
+        return jsonify(local_read_all()), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.post("/api/movies")
@@ -229,59 +259,64 @@ def create_movie():
         return jsonify({"error": str(e)}), 400
 
     movie = {"id": str(uuid.uuid4()), **fields}
-    if use_ydb():
-        ydb_upsert(movie)
-    else:
-        items = local_read_all()
-        items.append(movie)
-        local_write_all(items)
-    return jsonify(movie), 201
+    try:
+        if use_ydb():
+            ydb_upsert(movie)
+        else:
+            items = local_read_all()
+            items.append(movie)
+            local_write_all(items)
+        return jsonify(movie), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.put("/api/movies/<movie_id>")
 def update_movie(movie_id):
     data = request.get_json(silent=True) or {}
-    if use_ydb():
-        existing = ydb_get(movie_id)
-        if not existing:
-            return jsonify({"error": "Фильм не найден"}), 404
-        try:
+    try:
+        if use_ydb():
+            existing = ydb_get(movie_id)
+            if not existing:
+                return jsonify({"error": "Фильм не найден"}), 404
             fields = normalize_movie_input(data, existing)
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
-        updated = {"id": movie_id, **fields}
-        ydb_upsert(updated)
-        return jsonify(updated), 200
-
-    items = local_read_all()
-    for idx, item in enumerate(items):
-        if item["id"] == movie_id:
-            try:
-                fields = normalize_movie_input(data, item)
-            except ValueError as e:
-                return jsonify({"error": str(e)}), 400
             updated = {"id": movie_id, **fields}
-            items[idx] = updated
-            local_write_all(items)
+            ydb_upsert(updated)
             return jsonify(updated), 200
-    return jsonify({"error": "Фильм не найден"}), 404
+
+        items = local_read_all()
+        for idx, item in enumerate(items):
+            if item["id"] == movie_id:
+                fields = normalize_movie_input(data, item)
+                updated = {"id": movie_id, **fields}
+                items[idx] = updated
+                local_write_all(items)
+                return jsonify(updated), 200
+        return jsonify({"error": "Фильм не найден"}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.delete("/api/movies/<movie_id>")
 def remove_movie(movie_id):
-    if use_ydb():
-        existing = ydb_get(movie_id)
-        if not existing:
-            return jsonify({"error": "Фильм не найден"}), 404
-        ydb_delete(movie_id)
-        return jsonify({"deleted": True, "id": movie_id}), 200
+    try:
+        if use_ydb():
+            existing = ydb_get(movie_id)
+            if not existing:
+                return jsonify({"error": "Фильм не найден"}), 404
+            ydb_delete(movie_id)
+            return jsonify({"deleted": True, "id": movie_id}), 200
 
-    items = local_read_all()
-    new_items = [item for item in items if item["id"] != movie_id]
-    if len(new_items) == len(items):
-        return jsonify({"error": "Фильм не найден"}), 404
-    local_write_all(new_items)
-    return jsonify({"deleted": True, "id": movie_id}), 200
+        items = local_read_all()
+        new_items = [item for item in items if item["id"] != movie_id]
+        if len(new_items) == len(items):
+            return jsonify({"error": "Фильм не найден"}), 404
+        local_write_all(new_items)
+        return jsonify({"deleted": True, "id": movie_id}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ write_files:
       Environment="STATIC_BASE_URL=https://storage.yandexcloud.net/${static_bucket}"
       Environment="YDB_ENDPOINT=${ydb_endpoint}"
       Environment="YDB_DATABASE=${ydb_database}"
-      ExecStart=/opt/cinema/venv/bin/gunicorn --bind 0.0.0.0:8000 --workers 2 --timeout 60 app:app
+      ExecStart=/opt/cinema/venv/bin/gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 60 app:app
       Restart=always
       RestartSec=3
 
